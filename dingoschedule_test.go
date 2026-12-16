@@ -107,6 +107,7 @@ func TestFetchDingoScheduleNotFound(t *testing.T) {
 func TestFetchDingoScheduleRejectsBadRecords(t *testing.T) {
 	cases := map[string]*httptest.Server{
 		"server error":  dingoServer(t, http.StatusServiceUnavailable, `{"error":"not a producer"}`, nil),
+		"disabled":      plainNotFoundServer(t),
 		"wrong epoch":   dingoServer(t, http.StatusOK, dingoBody(673, testDingoPool, testDingoNonce, 1000, 500, "[1003]"), nil),
 		"short nonce":   dingoServer(t, http.StatusOK, dingoBody(674, testDingoPool, "0102", 1000, 500, "[1003]"), nil),
 		"slot past end": dingoServer(t, http.StatusOK, dingoBody(674, testDingoPool, testDingoNonce, 1000, 500, "[1500]"), nil),
@@ -228,4 +229,13 @@ func TestVerifyDingoScheduleIgnoresStoreError(t *testing.T) {
 	if idx.scheduleStale[674] || !idx.scheduleExists[674] {
 		t.Fatalf("store error marked the schedule stale")
 	}
+}
+
+// plainNotFoundServer answers like Dingo with the schedule endpoint disabled:
+// Go's mux plain-text 404.
+func plainNotFoundServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(srv.Close)
+	return srv
 }

@@ -84,7 +84,12 @@ func fetchDingoSchedule(
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound:
-		return nil, errDingoScheduleNotFound
+		// Dingo's "no schedule" 404 is JSON. A plain-text 404 is Go's mux:
+		// the endpoint is not enabled (or this is not Dingo's metrics port).
+		if strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+			return nil, errDingoScheduleNotFound
+		}
+		return nil, fmt.Errorf("dingo schedule endpoint not found at %s (enable leaderScheduleEndpoint on the Dingo node)", u.Redacted())
 	default:
 		return nil, fmt.Errorf("dingo schedule: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
