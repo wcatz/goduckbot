@@ -61,9 +61,6 @@ data:
       {{- if .Values.config.leaderlog.ntcQueryTimeout }}
       ntcQueryTimeout: {{ .Values.config.leaderlog.ntcQueryTimeout | quote }}
       {{- end }}
-      {{- if .Values.config.leaderlog.dingoURL }}
-      dingoURL: {{ .Values.config.leaderlog.dingoURL | quote }}
-      {{- end }}
     database:
       driver: {{ .Values.config.database.driver | quote }}
       {{- if eq .Values.config.database.driver "sqlite" }}

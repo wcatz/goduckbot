@@ -73,9 +73,7 @@ leaderlog:
   timeFormat: "12h"
 ```
 
-The `vrfKeyValue` is the `cborHex` field from your `vrf.skey` file (`5840` + 128 hex chars = 32-byte private scalar + 32-byte public key).
-
-If your block producer runs Dingo, set `leaderlog.dingoURL` to its metrics listener (for example `http://dingo-bp:12798`), with Dingo's leader schedule endpoint enabled. duckBot then posts the schedule the producer persisted instead of computing its own, for both the automatic post and `/leaderlog`. It checks Dingo every 10 minutes and reposts if Dingo's schedule changes. The CLI `leaderlog` and `history` commands still compute locally. SQLite is used by default with no extra config. For PostgreSQL:
+The `vrfKeyValue` is the `cborHex` field from your `vrf.skey` file (`5840` + 128 hex chars = 32-byte private scalar + 32-byte public key). SQLite is used by default with no extra config. For PostgreSQL:
 
 ```yaml
 database:
