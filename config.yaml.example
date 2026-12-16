@@ -46,6 +46,10 @@ leaderlog:
   # vrfKeyPath: "/keys/vrf.skey"  # file path (fallback, not recommended)
   timezone: "America/New_York"
   timeFormat: "12h"           # "12h" or "24h"
+  # dingoURL: "http://dingo-bp:12798"  # Read leader schedules from the forging Dingo
+  #                                    # node (its metrics listener, with the leader
+  #                                    # schedule endpoint enabled) instead of computing
+  #                                    # them. /leaderlog and the auto-post then use Dingo's.
 
   # Advanced (full mode only):
   # nonceIntegrityCheck: false  # After nonce backfill, verify computed nonces against Koios

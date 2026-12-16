@@ -56,6 +56,10 @@ config:
     timeFormat: "12h"
     # NtC query timeout for stake snapshot queries (Go duration, e.g. "10m", "30m")
     ntcQueryTimeout: "10m"
+    # Read leader schedules from the forging Dingo node instead of computing
+    # them (metrics listener base URL, e.g. "http://dingo-bp:12798"). Needs
+    # Dingo's leader schedule endpoint enabled.
+    dingoURL: ""
 
   database:
     driver: "sqlite"
