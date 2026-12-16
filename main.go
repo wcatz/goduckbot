@@ -169,8 +169,8 @@ type Indexer struct {
 	scheduleExists      map[int]bool      // cached: epoch -> schedule already in DB
 	nonceVerified       map[int]bool      // epoch -> schedule nonce confirmed against Koios
 	nonceVerifyAt       map[int]time.Time // epoch -> last Koios nonce check
-	scheduleStale       map[int]bool      // epoch -> stored schedule differs from Dingo's
-	dingoScheduleURL    string            // leaderlog.dingoURL: read schedules from Dingo instead of computing them
+	dingoURL            string            // leaderlog.dingoURL: forging Dingo's metrics listener; schedules post only once it confirms them
+	dingoCheck          dingoCheckState   // last logged Dingo comparison per epoch
 	syncer              *ChainSyncer      // nil in lite mode
 	lastBlockTime       int64             // atomic: unix timestamp of last block received
 	historicalSyncDone  int32             // atomic: 0 = syncing, 1 = done (lite mode starts at 1)
@@ -438,10 +438,7 @@ func (i *Indexer) Start() error {
 	if i.leaderlogTimeFormat != "24h" {
 		i.leaderlogTimeFormat = "12h"
 	}
-	i.dingoScheduleURL = viper.GetString("leaderlog.dingoURL")
-	if i.dingoScheduleURL != "" {
-		log.Printf("Leaderlog: schedules come from Dingo at %s", i.dingoScheduleURL)
-	}
+	i.dingoURL = viper.GetString("leaderlog.dingoURL")
 
 	// Load VRF key: prefer vrfKeyValue (inline CBOR hex), fall back to vrfKeyPath (file)
 	vrfKeyValue := viper.GetString("leaderlog.vrfKeyValue")
@@ -479,9 +476,13 @@ func (i *Indexer) Start() error {
 		i.scheduleExists = make(map[int]bool)
 		i.nonceVerified = make(map[int]bool)
 		i.nonceVerifyAt = make(map[int]time.Time)
-		i.scheduleStale = make(map[int]bool)
 		i.leaderlogArmedAt = time.Now().Add(5 * time.Minute) // don't auto-post on startup
 		log.Println("Nonce tracker initialized")
+
+		if i.dingoURL != "" {
+			log.Printf("Leaderlog: schedules post only after Dingo at %s confirms them", i.dingoURL)
+			go i.runDingoScheduleCheck(context.Background())
+		}
 
 		// Nonce backfill runs after historical sync (see runChainTail)
 	}
@@ -1636,24 +1637,22 @@ func (i *Indexer) checkLeaderlogTrigger(slot uint64) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		existing, err := i.store.GetLeaderSchedule(ctx, nextEpoch)
 		cancel()
-		if err == nil && existing != nil && i.dingoScheduleURL != "" && !i.scheduleStale[nextEpoch] {
-			// Dingo mode: a stored schedule stays until verifyDingoSchedule
-			// finds that Dingo's differs.
-			i.scheduleExists[nextEpoch] = true
-			i.leaderlogMu.Unlock()
-			return
-		}
-		if err == nil && existing != nil && i.dingoScheduleURL == "" {
+		if err == nil && existing != nil {
 			nonceCtx, nonceCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			currentNonce, nonceErr := i.store.GetFinalNonce(nonceCtx, nextEpoch)
 			nonceCancel()
 			if nonceErr == nil && currentNonce != nil {
 				if hex.EncodeToString(currentNonce) == existing.EpochNonce {
-					i.scheduleExists[nextEpoch] = true
-					i.leaderlogMu.Unlock()
-					return
+					if i.schedulePosted(nextEpoch) {
+						i.scheduleExists[nextEpoch] = true
+						i.leaderlogMu.Unlock()
+						return
+					}
+					// Dingo mode: computed but held back until Dingo
+					// confirms it; fall through to retry the post.
+				} else {
+					log.Printf("[leaderlog] epoch %d: advance schedule stale (nonce changed) — recomputing", nextEpoch)
 				}
-				log.Printf("[leaderlog] epoch %d: advance schedule stale (nonce changed) — recomputing", nextEpoch)
 			} else {
 				// Nonce unavailable — don't cache scheduleExists, retry next block
 				i.leaderlogMu.Unlock()
@@ -1712,22 +1711,20 @@ func (i *Indexer) checkLeaderlogTrigger(slot uint64) {
 	catchCtx, catchCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	existingSched, catchErr := i.store.GetLeaderSchedule(catchCtx, curEpoch)
 	catchCancel()
-	if catchErr == nil && existingSched != nil && i.dingoScheduleURL != "" && !i.scheduleStale[curEpoch] {
-		i.scheduleExists[curEpoch] = true
-		i.leaderlogMu.Unlock()
-		return
-	}
-	if catchErr == nil && existingSched != nil && i.dingoScheduleURL == "" {
+	if catchErr == nil && existingSched != nil {
 		nonceCtx, nonceCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		currentNonce, nonceErr := i.store.GetFinalNonce(nonceCtx, curEpoch)
 		nonceCancel()
 		if nonceErr == nil && currentNonce != nil {
 			if hex.EncodeToString(currentNonce) == existingSched.EpochNonce {
-				i.scheduleExists[curEpoch] = true
-				i.leaderlogMu.Unlock()
-				return
+				if i.schedulePosted(curEpoch) {
+					i.scheduleExists[curEpoch] = true
+					i.leaderlogMu.Unlock()
+					return
+				}
+			} else {
+				log.Printf("[leaderlog] epoch %d: catch-up schedule stale (nonce changed) — recomputing", curEpoch)
 			}
-			log.Printf("[leaderlog] epoch %d: catch-up schedule stale (nonce changed) — recomputing", curEpoch)
 		} else {
 			// Nonce unavailable — don't cache scheduleExists, retry next block
 			i.leaderlogMu.Unlock()
@@ -1769,21 +1766,11 @@ const scheduleNonceVerifyInterval = 10 * time.Minute
 // nonce unless it is already confirmed or was checked recently. Callers hold
 // i.leaderlogMu.
 func (i *Indexer) maybeVerifyScheduleNonceLocked(epoch int) {
-	if i.nonceVerifyAt == nil {
-		i.nonceVerifyAt = make(map[int]time.Time)
-	}
-	if i.dingoScheduleURL != "" {
-		// Dingo mode: compare the stored schedule with Dingo's, not the
-		// nonce with Koios.
-		if time.Since(i.nonceVerifyAt[epoch]) < scheduleNonceVerifyInterval {
-			return
-		}
-		i.nonceVerifyAt[epoch] = time.Now()
-		go i.verifyDingoSchedule(epoch)
-		return
-	}
 	if i.nonceTracker == nil || i.nonceVerified[epoch] {
 		return
+	}
+	if i.nonceVerifyAt == nil {
+		i.nonceVerifyAt = make(map[int]time.Time)
 	}
 	if time.Since(i.nonceVerifyAt[epoch]) < scheduleNonceVerifyInterval {
 		return
@@ -1907,22 +1894,43 @@ func (i *Indexer) calculateAndPostLeaderlog(epoch int) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
-	var schedule *LeaderSchedule
-	if i.dingoScheduleURL != "" {
-		// Dingo mode: post the schedule the forging node persisted.
-		var err error
-		schedule, err = i.dingoSchedule(ctx, epoch)
-		if err != nil {
-			log.Printf("Failed to read leader schedule for epoch %d from dingo: %v", epoch, err)
-			return false
+	// Get epoch nonce (local first, Koios fallback)
+	// epoch_nonces table stores final_nonce indexed to the epoch it's used for
+	epochNonce, err := i.nonceTracker.GetNonceForEpoch(epoch)
+	if err != nil {
+		log.Printf("Failed to get nonce for epoch %d: %v", epoch, err)
+		return false
+	}
+
+	// Dingo mode: a schedule already computed from this nonce is waiting for
+	// Dingo to confirm it; check it again instead of recomputing.
+	if i.dingoURL != "" {
+		if stored, sErr := i.store.GetLeaderSchedule(ctx, epoch); sErr == nil && stored != nil &&
+			stored.EpochNonce == hex.EncodeToString(epochNonce) {
+			return i.confirmAndPostLeaderlog(ctx, stored)
 		}
-	} else {
-		var err error
-		schedule, err = i.computeLeaderSchedule(ctx, epoch)
-		if err != nil {
-			log.Printf("%v", err)
-			return false
-		}
+	}
+
+	// Get pool + network stake via the shared helper (NtC mark snapshot first, Koios fallback)
+	poolStake, totalStake, stakeErr := i.queryStakeForLeaderlog(ctx, epoch)
+	if stakeErr != nil {
+		log.Printf("No stake data available for epoch %d: %v", epoch, stakeErr)
+		return false
+	}
+
+	// Calculate schedule
+	epochLength := GetEpochLength(i.networkMagic)
+	epochStartSlot := GetEpochStartSlot(epoch, i.networkMagic)
+	slotToTimeFn := makeSlotToTime(i.networkMagic)
+
+	schedule, err := CalculateLeaderSchedule(
+		epoch, epochNonce, i.vrfKey,
+		poolStake, totalStake,
+		epochLength, epochStartSlot, slotToTimeFn,
+	)
+	if err != nil {
+		log.Printf("Failed to calculate leader schedule for epoch %d: %v", epoch, err)
+		return false
 	}
 
 	log.Printf("Epoch %d: %d slots assigned (expected %.2f)",
@@ -1937,15 +1945,15 @@ func (i *Indexer) calculateAndPostLeaderlog(epoch int) bool {
 		log.Printf("Failed to store leader schedule: %v", err)
 	}
 
+	if i.dingoURL != "" {
+		return i.confirmAndPostLeaderlog(ctx, schedule)
+	}
+
 	// Post to Telegram if enabled
 	if i.telegramEnabled && i.bot != nil {
 		msg := FormatScheduleForTelegram(schedule, i.poolName, i.leaderlogTZ, i.leaderlogTimeFormat)
 		if reposting {
-			reason := "epoch nonce updated"
-			if i.dingoScheduleURL != "" {
-				reason = "from the block producer's own schedule"
-			}
-			msg = fmt.Sprintf("⚠️ Corrected leader schedule for epoch %d (%s); it replaces the earlier post.\n\n", epoch, reason) + msg
+			msg = fmt.Sprintf("⚠️ Corrected leader schedule for epoch %d (epoch nonce updated); it replaces the earlier post.\n\n", epoch) + msg
 		}
 
 		channelID, err := strconv.ParseInt(i.telegramChannel, 10, 64)
@@ -1983,39 +1991,81 @@ func (i *Indexer) calculateAndPostLeaderlog(epoch int) bool {
 	if err := i.store.MarkSchedulePosted(ctx, epoch); err != nil {
 		log.Printf("Failed to mark schedule as posted: %v", err)
 	}
-	i.leaderlogMu.Lock()
-	delete(i.scheduleStale, epoch)
-	i.leaderlogMu.Unlock()
 
 	log.Printf("Leader schedule for epoch %d posted", epoch)
 	return true
 }
 
-// computeLeaderSchedule calculates epoch's leader schedule locally from the
-// tracked epoch nonce (local first, Koios fallback) and the pool and network
-// stake (NtC mark snapshot first, Koios fallback).
-func (i *Indexer) computeLeaderSchedule(ctx context.Context, epoch int) (*LeaderSchedule, error) {
-	// epoch_nonces table stores final_nonce indexed to the epoch it's used for
-	epochNonce, err := i.nonceTracker.GetNonceForEpoch(epoch)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get nonce for epoch %d: %w", epoch, err)
+// schedulePosted reports whether epoch's stored schedule counts as handled:
+// always without Dingo, and only once posted in Dingo mode, where a computed
+// schedule waits unposted until Dingo confirms it.
+func (i *Indexer) schedulePosted(epoch int) bool {
+	if i.dingoURL == "" {
+		return true
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return i.store.IsSchedulePosted(ctx, epoch)
+}
 
-	poolStake, totalStake, stakeErr := i.queryStakeForLeaderlog(ctx, epoch)
-	if stakeErr != nil {
-		return nil, fmt.Errorf("no stake data available for epoch %d: %w", epoch, stakeErr)
+// confirmAndPostLeaderlog posts a stored schedule once Dingo confirms it
+// (Dingo mode). Nothing reaches Telegram before that: an unconfirmed or
+// mismatched schedule returns false so the trigger retries after its
+// cooldown, and the mismatch is logged with duckBot's inputs. A schedule for
+// an epoch that was already posted is never posted again; a changed one is
+// only logged.
+func (i *Indexer) confirmAndPostLeaderlog(ctx context.Context, schedule *LeaderSchedule) bool {
+	epoch := schedule.Epoch
+	if err := i.confirmScheduleWithDingo(ctx, schedule); err != nil {
+		log.Printf("[leaderlog] epoch %d: holding the schedule back: %v", epoch, err)
+		return false
 	}
+	if i.store.IsSchedulePosted(ctx, epoch) {
+		log.Printf("[leaderlog] epoch %d: schedule already posted; the confirmed schedule is stored, not reposted", epoch)
+		return true
+	}
+	if i.telegramEnabled && i.bot != nil {
+		channelID, err := strconv.ParseInt(i.telegramChannel, 10, 64)
+		if err != nil {
+			log.Printf("Failed to parse telegram channel ID: %v", err)
+			return false
+		}
+		msg := FormatScheduleForTelegram(schedule, i.poolName, i.leaderlogTZ, i.leaderlogTimeFormat)
+		if !i.sendLongMessage(&telebot.Chat{ID: channelID}, msg) {
+			return false
+		}
+	}
+	if err := i.store.MarkSchedulePosted(ctx, epoch); err != nil {
+		log.Printf("Failed to mark schedule as posted: %v", err)
+	}
+	log.Printf("Leader schedule for epoch %d posted (confirmed by Dingo)", epoch)
+	return true
+}
 
-	schedule, err := CalculateLeaderSchedule(
-		epoch, epochNonce, i.vrfKey,
-		poolStake, totalStake,
-		GetEpochLength(i.networkMagic), GetEpochStartSlot(epoch, i.networkMagic),
-		makeSlotToTime(i.networkMagic),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to calculate leader schedule for epoch %d: %w", epoch, err)
+// sendLongMessage sends msg to chat, split at newlines into Telegram's
+// 4096-character limit. It reports whether every chunk was sent.
+func (i *Indexer) sendLongMessage(chat *telebot.Chat, msg string) bool {
+	for len(msg) > 0 {
+		chunk := msg
+		if len(chunk) > 4096 {
+			cut := 4096
+			for cut > 0 && chunk[cut-1] != '\n' {
+				cut--
+			}
+			if cut == 0 {
+				cut = 4096
+			}
+			chunk = msg[:cut]
+			msg = msg[cut:]
+		} else {
+			msg = ""
+		}
+		if _, err := i.bot.Send(chat, chunk); err != nil {
+			log.Printf("Failed to send leaderlog to Telegram: %v", err)
+			return false
+		}
 	}
-	return schedule, nil
+	return true
 }
 
 // backfillSchedules calculates leader schedules for all historical epochs
@@ -2179,16 +2229,6 @@ func (i *Indexer) buildLeaderlogHistory(ctx context.Context) error {
 
 		// Get or compute leader schedule
 		schedule, _ := i.store.GetLeaderSchedule(ctx, epoch)
-		if schedule == nil && i.dingoScheduleURL != "" {
-			// Dingo mode: prefer the schedule Dingo persisted. Epochs it does
-			// not keep (before it forged for this pool) are still computed.
-			if fromDingo, dErr := i.dingoSchedule(ctx, epoch); dErr == nil {
-				schedule = fromDingo
-				if storeErr := i.store.InsertLeaderSchedule(ctx, schedule); storeErr != nil {
-					log.Printf("[history] epoch %d: store schedule failed: %v", epoch, storeErr)
-				}
-			}
-		}
 		if schedule == nil {
 			// Need to compute — get nonce and stake
 			nonce, nErr := i.store.GetFinalNonce(ctx, epoch)

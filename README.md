@@ -75,7 +75,7 @@ leaderlog:
 
 The `vrfKeyValue` is the `cborHex` field from your `vrf.skey` file (`5840` + 128 hex chars = 32-byte private scalar + 32-byte public key).
 
-If your block producer runs Dingo, set `leaderlog.dingoURL` to its metrics listener (for example `http://dingo-bp:12798`), with Dingo's leader schedule endpoint enabled. duckBot then posts the schedule the producer persisted instead of computing its own, for both the automatic post and `/leaderlog`. It checks Dingo every 10 minutes and reposts if Dingo's schedule changes. The CLI `leaderlog` and `history` commands still compute locally. SQLite is used by default with no extra config. For PostgreSQL:
+If your block producer runs Dingo, set `leaderlog.dingoURL` to its metrics listener (for example `http://dingo-bp:12798`). duckBot still computes the schedule, but posts it only after Dingo's metrics confirm it: the same number of leader slots, and Dingo's next leader slot among duckBot's. Dingo confirms the next epoch once it has computed that epoch's schedule, or at the epoch start if Dingo restarted in between. A mismatch is never posted. It is logged with the nonce and stake duckBot used, and retried. `/leaderlog` says a current or next epoch's schedule is "not confirmed yet" until then, and `/nextblock` uses Dingo's next leader slot. Once a schedule is posted, it is never reposted. SQLite is used by default with no extra config. For PostgreSQL:
 
 ```yaml
 database:
