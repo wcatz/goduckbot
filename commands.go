@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -438,6 +439,11 @@ func (i *Indexer) computeAndReplyLeaderlog(chat *telebot.Chat, targetEpoch int) 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
+	if i.dingoScheduleURL != "" {
+		i.replyLeaderlogFromDingo(ctx, chat, targetEpoch)
+		return
+	}
+
 	// Check DB first — only return the cached schedule when the stored nonce is
 	// verified to match the current epoch nonce. If we cannot fetch the nonce
 	// (error or nil) we cannot confirm freshness, so fall through and recompute.
@@ -525,6 +531,32 @@ func (i *Indexer) computeAndReplyLeaderlog(chat *telebot.Chat, targetEpoch int) 
 
 	msg := FormatScheduleForTelegram(schedule, i.poolName, i.leaderlogTZ, i.leaderlogTimeFormat)
 	reply(msg)
+}
+
+// replyLeaderlogFromDingo answers /leaderlog with the schedule Dingo persisted
+// for targetEpoch, storing it. When Dingo has none (not computed yet, or an
+// epoch it no longer keeps), it falls back to the stored copy.
+func (i *Indexer) replyLeaderlogFromDingo(ctx context.Context, chat *telebot.Chat, targetEpoch int) {
+	schedule, err := i.dingoSchedule(ctx, targetEpoch)
+	if err == nil {
+		if storeErr := i.store.InsertLeaderSchedule(ctx, schedule); storeErr != nil {
+			log.Printf("Failed to store schedule for epoch %d: %v", targetEpoch, storeErr)
+		}
+		i.bot.Send(chat, FormatScheduleForTelegram(schedule, i.poolName, i.leaderlogTZ, i.leaderlogTimeFormat))
+		return
+	}
+	if !errors.Is(err, errDingoScheduleNotFound) {
+		log.Printf("[leaderlog] epoch %d: dingo schedule: %v", targetEpoch, err)
+	}
+	if stored, storedErr := i.store.GetLeaderSchedule(ctx, targetEpoch); storedErr == nil && stored != nil {
+		i.bot.Send(chat, FormatScheduleForTelegram(stored, i.poolName, i.leaderlogTZ, i.leaderlogTimeFormat))
+		return
+	}
+	if errors.Is(err, errDingoScheduleNotFound) {
+		i.bot.Send(chat, fmt.Sprintf("Dingo has no leader schedule for epoch %d yet.", targetEpoch))
+		return
+	}
+	i.bot.Send(chat, fmt.Sprintf("Failed to read the leader schedule for epoch %d from Dingo.", targetEpoch))
 }
 
 func (i *Indexer) cmdNonce(m *telebot.Message) {
