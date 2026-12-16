@@ -457,13 +457,11 @@ func (i *Indexer) computeAndReplyLeaderlog(chat *telebot.Chat, targetEpoch int) 
 				if stakeErr != nil {
 					log.Printf("[leaderlog] epoch %d: stake re-verification failed (%v), serving cached schedule",
 						targetEpoch, stakeErr)
-					msg := FormatScheduleForTelegram(stored, i.poolName, i.leaderlogTZ, i.leaderlogTimeFormat)
-					i.bot.Send(chat, msg)
+					i.bot.Send(chat, i.leaderlogReplyText(ctx, stored))
 					return
 				}
 				if poolStake == stored.PoolStake && totalStake == stored.TotalStake {
-					msg := FormatScheduleForTelegram(stored, i.poolName, i.leaderlogTZ, i.leaderlogTimeFormat)
-					i.bot.Send(chat, msg)
+					i.bot.Send(chat, i.leaderlogReplyText(ctx, stored))
 					return
 				}
 				log.Printf("[leaderlog] epoch %d: stored stake (pool=%d total=%d) stale vs fresh (pool=%d total=%d) — recomputing",
@@ -523,8 +521,20 @@ func (i *Indexer) computeAndReplyLeaderlog(chat *telebot.Chat, targetEpoch int) 
 		log.Printf("Failed to store schedule for epoch %d: %v", targetEpoch, storeErr)
 	}
 
-	msg := FormatScheduleForTelegram(schedule, i.poolName, i.leaderlogTZ, i.leaderlogTimeFormat)
-	reply(msg)
+	reply(i.leaderlogReplyText(ctx, schedule))
+}
+
+// leaderlogReplyText is the /leaderlog answer for schedule. In Dingo mode a
+// current or future epoch's schedule is shown only once Dingo confirms it;
+// until then (or on a mismatch, which is logged) the reply says it is not
+// confirmed yet. Past epochs are shown as stored.
+func (i *Indexer) leaderlogReplyText(ctx context.Context, schedule *LeaderSchedule) string {
+	if i.dingoURL != "" && schedule.Epoch >= i.getCurrentEpoch() {
+		if err := i.confirmScheduleWithDingo(ctx, schedule); err != nil {
+			return fmt.Sprintf("Leader schedule for epoch %d is not confirmed yet.", schedule.Epoch)
+		}
+	}
+	return FormatScheduleForTelegram(schedule, i.poolName, i.leaderlogTZ, i.leaderlogTimeFormat)
 }
 
 func (i *Indexer) cmdNonce(m *telebot.Message) {
@@ -842,6 +852,15 @@ func (i *Indexer) cmdNextBlock(m *telebot.Message) {
 		return
 	}
 
+	// Dingo mode: the block producer's own next leader slot.
+	dingoCtx, dingoCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	dingoSlot, dingoAt, dingoOK := i.dingoNextSlot(dingoCtx)
+	dingoCancel()
+	if dingoOK {
+		i.bot.Send(m.Chat, i.formatNextBlock(dingoSlot, dingoAt))
+		return
+	}
+
 	currentEpoch := i.getCurrentEpoch()
 
 	// Try DB first with short timeout
@@ -918,6 +937,11 @@ func (i *Indexer) cmdNextBlock(m *telebot.Message) {
 		return
 	}
 
+	i.bot.Send(m.Chat, i.formatNextBlock(nextSlot.Slot, nextSlot.At))
+}
+
+// formatNextBlock renders the /nextblock answer for a leader slot at time at.
+func (i *Indexer) formatNextBlock(slot uint64, at time.Time) string {
 	// Load timezone for display
 	loc, err := time.LoadLocation(i.leaderlogTZ)
 	if err != nil {
@@ -925,7 +949,7 @@ func (i *Indexer) cmdNextBlock(m *telebot.Message) {
 	}
 
 	// Calculate time remaining
-	timeUntil := time.Until(nextSlot.At)
+	timeUntil := time.Until(at)
 	hours := int(timeUntil.Hours())
 	minutes := int(timeUntil.Minutes()) % 60
 	seconds := int(timeUntil.Seconds()) % 60
@@ -940,22 +964,20 @@ func (i *Indexer) cmdNextBlock(m *telebot.Message) {
 		countdown = fmt.Sprintf("%ds", seconds)
 	}
 
-	localTime := nextSlot.At.In(loc)
+	localTime := at.In(loc)
 
 	timeFmt := "01/02/2006 03:04:05 PM MST"
 	if i.leaderlogTimeFormat == "24h" {
 		timeFmt = "01/02/2006 15:04:05 MST"
 	}
 
-	msg := fmt.Sprintf("\U0001F4C5 Next Scheduled Block\n\n"+
+	return fmt.Sprintf("\U0001F4C5 Next Scheduled Block\n\n"+
 		"Slot: %d\n"+
 		"Time: %s\n"+
 		"Countdown: %s\n",
-		nextSlot.Slot,
+		slot,
 		localTime.Format(timeFmt),
 		countdown)
-
-	i.bot.Send(m.Chat, msg)
 }
 
 
