@@ -189,7 +189,13 @@ func (i *Indexer) verifyDingoSchedule(epoch int) {
 		return
 	}
 	stored, err := i.store.GetLeaderSchedule(ctx, epoch)
-	if err == nil && sameLeaderSchedule(stored, fromDingo) {
+	if err != nil {
+		// Only called for an epoch whose schedule is stored; a read error is
+		// a DB problem, not a schedule change, so don't repost over it.
+		log.Printf("[leaderlog] epoch %d: reading stored schedule for dingo check: %v", epoch, err)
+		return
+	}
+	if sameLeaderSchedule(stored, fromDingo) {
 		return
 	}
 	log.Printf("[leaderlog] epoch %d: stored schedule differs from dingo (%d slots) — reposting dingo's",

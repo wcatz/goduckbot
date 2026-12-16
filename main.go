@@ -2179,6 +2179,16 @@ func (i *Indexer) buildLeaderlogHistory(ctx context.Context) error {
 
 		// Get or compute leader schedule
 		schedule, _ := i.store.GetLeaderSchedule(ctx, epoch)
+		if schedule == nil && i.dingoScheduleURL != "" {
+			// Dingo mode: prefer the schedule Dingo persisted. Epochs it does
+			// not keep (before it forged for this pool) are still computed.
+			if fromDingo, dErr := i.dingoSchedule(ctx, epoch); dErr == nil {
+				schedule = fromDingo
+				if storeErr := i.store.InsertLeaderSchedule(ctx, schedule); storeErr != nil {
+					log.Printf("[history] epoch %d: store schedule failed: %v", epoch, storeErr)
+				}
+			}
+		}
 		if schedule == nil {
 			// Need to compute — get nonce and stake
 			nonce, nErr := i.store.GetFinalNonce(ctx, epoch)

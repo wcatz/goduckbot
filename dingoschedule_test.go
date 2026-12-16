@@ -206,3 +206,26 @@ func TestComputeAndReplyLeaderlogFromDingo(t *testing.T) {
 		t.Fatalf("dingo schedule not stored: %+v", store.insertedSchedule)
 	}
 }
+
+type errScheduleStore struct{ stubStore }
+
+func (s *errScheduleStore) GetLeaderSchedule(ctx context.Context, epoch int) (*LeaderSchedule, error) {
+	return nil, errors.New("db down")
+}
+
+// A DB read error is not a schedule change: it must not trigger a repost.
+func TestVerifyDingoScheduleIgnoresStoreError(t *testing.T) {
+	srv := dingoServer(t, http.StatusOK, dingoBody(674, testDingoPool, testDingoNonce, 1000, 500, "[1003]"), nil)
+	idx := &Indexer{
+		store:            &errScheduleStore{},
+		dingoScheduleURL: srv.URL,
+		poolId:           testDingoPool,
+		networkMagic:     MainnetNetworkMagic,
+		scheduleExists:   map[int]bool{674: true},
+		leaderlogFailed:  map[int]time.Time{},
+	}
+	idx.verifyDingoSchedule(674)
+	if idx.scheduleStale[674] || !idx.scheduleExists[674] {
+		t.Fatalf("store error marked the schedule stale")
+	}
+}

@@ -881,6 +881,23 @@ func (i *Indexer) cmdNextBlock(m *telebot.Message) {
 	schedule, err := i.store.GetLeaderSchedule(ctxShort, currentEpoch)
 	cancelShort()
 
+	// Dingo mode: a missing schedule comes from Dingo, never a local compute.
+	if (err != nil || schedule == nil) && i.dingoScheduleURL != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		fromDingo, dErr := i.dingoSchedule(ctx, currentEpoch)
+		if dErr != nil {
+			cancel()
+			log.Printf("[nextblock] epoch %d: dingo schedule: %v", currentEpoch, dErr)
+			i.bot.Send(m.Chat, fmt.Sprintf("No leader schedule from Dingo for epoch %d yet.", currentEpoch))
+			return
+		}
+		if storeErr := i.store.InsertLeaderSchedule(ctx, fromDingo); storeErr != nil {
+			log.Printf("Failed to store schedule from /nextblock: %v", storeErr)
+		}
+		cancel()
+		schedule, err = fromDingo, nil
+	}
+
 	// If no schedule, auto-compute it
 	if err != nil || schedule == nil {
 		sent, sendErr := i.bot.Send(m.Chat, "\U0001F986 Schedule not in database. Running leaderlog... standby quack")
