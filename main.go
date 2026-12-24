@@ -182,6 +182,8 @@ type Indexer struct {
 	exUnitsEpoch  int
 	maxBlockSteps int64
 	maxBlockMem   int64
+	// Minted blocks awaiting chain depth + Koios confirmation (blocknotify.go)
+	mintState
 }
 
 // isSynced returns true when historical sync is complete (or in lite mode).
@@ -886,8 +888,8 @@ func (i *Indexer) startAdderPipeline() error {
 					if !firstStart && i.mode != "full" {
 						epoch := koios.EpochNo(i.getCurrentEpoch())
 						if eb, err := i.koios.GetPoolBlocks(context.Background(), koios.PoolID(i.bech32PoolId), &epoch, nil); err == nil && eb.Data != nil {
-							i.epochBlocks = len(eb.Data)
-							log.Printf("Resynced epoch block count from Koios: %d", i.epochBlocks)
+							n := i.resyncEpochBlocks(eb.Data)
+							log.Printf("Resynced epoch block count from Koios: %d", n)
 						}
 					}
 				}
@@ -1005,6 +1007,10 @@ func (i *Indexer) handleEvent(evt event.Event) error {
 	// Handle rollback: remove forked blocks from DB so they don't become stale intersection points
 	if evt.Type == "input.rollback" {
 		if rb, ok := evt.Payload.(event.RollbackEvent); ok {
+			// Cancel our own minted blocks above the rollback point before anything
+			// else, so an in-flight Koios verification can never announce them.
+			i.cancelMintsAfterRollback(rb.SlotNumber)
+
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			n, err := i.store.DeleteBlocksAfterSlot(ctx, rb.SlotNumber)
 			cancel()
@@ -1031,14 +1037,16 @@ func (i *Indexer) handleEvent(evt event.Event) error {
 				// Only needed when blocks were actually deleted; short rollbacks with
 				// nothing removed can't have changed the count.
 				if rollbackEpoch := SlotToEpoch(rb.SlotNumber, i.networkMagic); rollbackEpoch != i.epoch {
+					i.mintMu.Lock()
 					i.epoch = rollbackEpoch
+					i.mintMu.Unlock()
 				}
 				if i.koios != nil {
 					koiosCtx, koiosCancel := context.WithTimeout(context.Background(), 30*time.Second)
 					epoch := koios.EpochNo(i.epoch)
 					if eb, ebErr := i.koios.GetPoolBlocks(koiosCtx, koios.PoolID(i.bech32PoolId), &epoch, nil); ebErr == nil && eb.Data != nil {
-						i.epochBlocks = len(eb.Data)
-						log.Printf("Resynced epoch block count from Koios after rollback: %d", i.epochBlocks)
+						n := i.resyncEpochBlocks(eb.Data)
+						log.Printf("Resynced epoch block count from Koios after rollback: %d", n)
 					}
 					koiosCancel()
 				}
@@ -1110,26 +1118,22 @@ func (i *Indexer) handleEvent(evt event.Event) error {
 		blockEvent.Payload.BlockHash,
 		vrfHex, timeDiffString)
 
-	// Customize links based on the network magic number
-	var cexplorerLink string
-	switch i.networkMagic {
-	case PreprodNetworkMagic:
-		cexplorerLink = "https://preprod.cexplorer.io/block/"
-	case PreviewNetworkMagic:
-		cexplorerLink = "https://preview.cexplorer.io/block/"
-	default:
-		cexplorerLink = "https://cexplorer.io/block/"
-	}
-
 	// Derive epoch from block slot (not wall clock) for correct nonce tracking.
 	// Wall clock can disagree at epoch boundaries if a late block arrives after
 	// the boundary time, which would misattribute the block's epoch and corrupt
 	// nonce evolution and TICKN η_ph (last block hash per epoch).
 	blockEpoch := SlotToEpoch(blockEvent.Context.SlotNumber, i.networkMagic)
 	if blockEpoch != i.epoch {
+		i.mintMu.Lock()
+		i.prevEpoch, i.prevEpochBlocks = i.epoch, i.epochBlocks
 		i.epoch = blockEpoch
 		i.epochBlocks = 0
+		i.mintMu.Unlock()
 	}
+
+	// Advance pending minted blocks: orphan them on a competing block, start
+	// Koios verification once they are deep enough.
+	i.observeChainBlock(blockEvent.Context.SlotNumber, blockEvent.Context.BlockNumber, blockEvent.Payload.BlockHash)
 
 	// Track VRF data for nonce evolution (only after historical sync completes,
 	// otherwise historical sync and live tail would corrupt the nonce tracker)
@@ -1143,99 +1147,45 @@ func (i *Indexer) handleEvent(evt event.Event) error {
 		i.checkLeaderlogTrigger(blockEvent.Context.SlotNumber)
 	}
 
-	// If the block event is from the pool, process it.
-	// Skip notification and counting for slots within the replay fence — those
-	// blocks are already counted from the pre-disconnect run; the 100-block
-	// overlap window on full-mode reconnect would otherwise double-count them.
+	// If the block event is from the pool, queue it for confirmation. Counting
+	// and notification happen only once it is confirmBlocks deep and Koios
+	// reports it on-chain (see blocknotify.go), so a block that loses a slot
+	// battle is never announced. Slots within the replay fence were already
+	// counted by an earlier run; queueMint skips them unless this process
+	// queued them itself and a reconnect rollback cancelled them.
 	if blockEvent.Payload.IssuerVkey == i.poolId {
-		if fence := atomic.LoadUint64(&i.replayFenceSlot); fence > 0 && blockEvent.Context.SlotNumber <= fence {
-			log.Printf("[MINTED-REPLAY] slot %d (fenced, skipping count/notify)", blockEvent.Context.SlotNumber)
-		} else {
-			i.epochBlocks++
-			i.totalBlocks++
+		fence := atomic.LoadUint64(&i.replayFenceSlot)
+		fenced := fence > 0 && blockEvent.Context.SlotNumber <= fence
 
-			blockSizeKB := float64(blockEvent.Payload.BlockBodySize) / 1024
-			sizePercentage := (blockSizeKB / fullBlockSize) * 100
+		blockSizeKB := float64(blockEvent.Payload.BlockBodySize) / 1024
+		sizePercentage := (blockSizeKB / fullBlockSize) * 100
 
-			log.Printf("[MINTED] slot %d | hash %s | txs %d | %.1fKB (%.0f%%) | epoch %d | lifetime %d",
+		notif := mintNotification{
+			PoolName:       i.poolName,
+			TxCount:        blockEvent.Payload.TransactionCount,
+			SizePercentage: sizePercentage,
+			Interval:       timeDiffString,
+		}
+		if ledgerBlock != nil {
+			notif.HasBlock = true
+			notif.ScriptTxs, notif.Steps, notif.Mem = blockScriptUsage(ledgerBlock)
+			if notif.ScriptTxs > 0 {
+				notif.MaxSteps, notif.MaxMem = i.getMaxBlockExUnits(blockEpoch)
+			}
+			notif.ProtoMinor, notif.HasProto = headerProtoMinor(ledgerBlock.Header())
+		}
+		if i.queueMint(&pendingMint{
+			Slot:        blockEvent.Context.SlotNumber,
+			BlockNumber: blockEvent.Context.BlockNumber,
+			BlockHash:   blockEvent.Payload.BlockHash,
+			BlockEpoch:  blockEpoch,
+			base:        notif,
+		}, fenced) {
+			log.Printf("[MINTED] slot %d | hash %s | txs %d | %.1fKB (%.0f%%) | pending confirmation",
 				blockEvent.Context.SlotNumber,
 				truncHash(blockEvent.Payload.BlockHash, 16),
 				blockEvent.Payload.TransactionCount,
-				blockSizeKB, sizePercentage,
-				i.epochBlocks, i.totalBlocks)
-
-			notif := mintNotification{
-				PoolName:       i.poolName,
-				TxCount:        blockEvent.Payload.TransactionCount,
-				SizePercentage: sizePercentage,
-				Interval:       timeDiffString,
-				EpochBlocks:    i.epochBlocks,
-				TotalBlocks:    i.totalBlocks,
-			}
-			if ledgerBlock != nil {
-				notif.HasBlock = true
-				notif.ScriptTxs, notif.Steps, notif.Mem = blockScriptUsage(ledgerBlock)
-				if notif.ScriptTxs > 0 {
-					notif.MaxSteps, notif.MaxMem = i.getMaxBlockExUnits(blockEpoch)
-				}
-				notif.ProtoMinor, notif.HasProto = headerProtoMinor(ledgerBlock.Header())
-				if notif.HasProto {
-					notif.NodeBlocks, notif.HasNodeBlocks = i.countNodeBlock(notif.ProtoMinor)
-				}
-			}
-			tgNotif := notif
-			tgNotif.Links = append(tgNotif.Links, "Cexplorer: "+cexplorerLink+blockEvent.Payload.BlockHash)
-			msg := formatMintMessage(tgNotif)
-
-			// Get duck media for notifications
-			mediaURL, isGif, mediaErr := i.getDuckMedia()
-			if mediaErr != nil {
-				log.Printf("failed to fetch duck media: %v", mediaErr)
-			}
-
-			// Send Telegram notification if enabled
-			if i.telegramEnabled && i.bot != nil {
-				channelID, err := strconv.ParseInt(i.telegramChannel, 10, 64)
-				if err != nil {
-					log.Printf("failed to parse telegram channel ID: %s", err)
-				} else {
-					chat := &telebot.Chat{ID: channelID}
-					sent := false
-					if mediaURL != "" {
-						if isGif {
-							animation := &telebot.Animation{File: telebot.FromURL(mediaURL), Caption: msg}
-							if _, err = i.bot.Send(chat, animation); err != nil {
-								log.Printf("failed to send Telegram GIF: %s", err)
-							} else {
-								sent = true
-							}
-						} else {
-							photo := &telebot.Photo{File: telebot.FromURL(mediaURL), Caption: msg}
-							if _, err = i.bot.Send(chat, photo); err != nil {
-								log.Printf("failed to send Telegram photo: %s", err)
-							} else {
-								sent = true
-							}
-						}
-					}
-					if !sent {
-						i.bot.Send(chat, msg)
-					}
-				}
-			}
-
-			// Send tweet if Twitter is enabled (same format as Telegram, minus the
-			// pool name line, with a single AdaStat link to stay under 280 chars)
-			if i.twitterEnabled {
-				xNotif := notif
-				xNotif.PoolName = ""
-				xNotif.Links = []string{adastatBlockURL(i.networkMagic, blockEvent.Payload.BlockHash)}
-				tweetMsg := formatMintMessage(xNotif)
-
-				if err := i.sendTweet(tweetMsg, mediaURL, isGif); err != nil {
-					log.Printf("failed to send tweet: %s", err)
-				}
-			}
+				blockSizeKB, sizePercentage)
 		}
 	}
 
@@ -1246,6 +1196,74 @@ func (i *Indexer) handleEvent(evt event.Event) error {
 	}
 
 	return nil
+}
+
+// sendMintNotifications posts a confirmed minted block to Telegram and X.
+func (i *Indexer) sendMintNotifications(notif mintNotification, blockHash string) {
+	// Customize links based on the network magic number
+	var cexplorerLink string
+	switch i.networkMagic {
+	case PreprodNetworkMagic:
+		cexplorerLink = "https://preprod.cexplorer.io/block/"
+	case PreviewNetworkMagic:
+		cexplorerLink = "https://preview.cexplorer.io/block/"
+	default:
+		cexplorerLink = "https://cexplorer.io/block/"
+	}
+
+	tgNotif := notif
+	tgNotif.Links = append(tgNotif.Links, "Cexplorer: "+cexplorerLink+blockHash)
+	msg := formatMintMessage(tgNotif)
+
+	// Get duck media for notifications
+	mediaURL, isGif, mediaErr := i.getDuckMedia()
+	if mediaErr != nil {
+		log.Printf("failed to fetch duck media: %v", mediaErr)
+	}
+
+	// Send Telegram notification if enabled
+	if i.telegramEnabled && i.bot != nil {
+		channelID, err := strconv.ParseInt(i.telegramChannel, 10, 64)
+		if err != nil {
+			log.Printf("failed to parse telegram channel ID: %s", err)
+		} else {
+			chat := &telebot.Chat{ID: channelID}
+			sent := false
+			if mediaURL != "" {
+				if isGif {
+					animation := &telebot.Animation{File: telebot.FromURL(mediaURL), Caption: msg}
+					if _, err = i.bot.Send(chat, animation); err != nil {
+						log.Printf("failed to send Telegram GIF: %s", err)
+					} else {
+						sent = true
+					}
+				} else {
+					photo := &telebot.Photo{File: telebot.FromURL(mediaURL), Caption: msg}
+					if _, err = i.bot.Send(chat, photo); err != nil {
+						log.Printf("failed to send Telegram photo: %s", err)
+					} else {
+						sent = true
+					}
+				}
+			}
+			if !sent {
+				i.bot.Send(chat, msg)
+			}
+		}
+	}
+
+	// Send tweet if Twitter is enabled (same format as Telegram, minus the
+	// pool name line, with a single AdaStat link to stay under 280 chars)
+	if i.twitterEnabled {
+		xNotif := notif
+		xNotif.PoolName = ""
+		xNotif.Links = []string{adastatBlockURL(i.networkMagic, blockHash)}
+		tweetMsg := formatMintMessage(xNotif)
+
+		if err := i.sendTweet(tweetMsg, mediaURL, isGif); err != nil {
+			log.Printf("failed to send tweet: %s", err)
+		}
+	}
 }
 
 // extractVrfOutput extracts VRF output from a ledger.BlockHeader (adder live tail).
